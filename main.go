@@ -25,6 +25,7 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/acme/webhook/cmd"
 	cmmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/cert-manager/cert-manager/pkg/issuer/acme/dns/util"
+	"k8s.io/klog/v2"
 )
 
 var GroupName = os.Getenv("GROUP_NAME")
@@ -105,29 +106,34 @@ func (c *aliDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 		return err
 	}
 
-	// TODO: do something more useful with the decoded configuration
-	fmt.Printf("Decoded configuration: %v\n", cfg)
+	klog.V(4).Infof("Decoded configuration: %v", cfg)
 
 	accessToken, err := c.loadSecretData(cfg.AccessToken, ch.ResourceNamespace)
 	if err != nil {
-		return err
+		klog.V(3).Info("alicloud: failed to load secret for accesss token")
 	}
 	secretKey, err := c.loadSecretData(cfg.SecretToken, ch.ResourceNamespace)
 	if err != nil {
-		return err
+		klog.V(3).Info("alicloud: failed to load secret for secret key")
 	}
 
 	var cc *credentials.Config = nil
 
 	if len(accessToken) != 0 && len(secretKey) != 0 {
+		klog.V(2).Info("alicloud: using access_key for config credentials")
 		cc = new(credentials.Config).
 			SetType("access_key").
 			SetAccessKeyId(string(accessToken)).
 			SetAccessKeySecret(string(secretKey))
+	} else { // RRSA or Worker RAM role flow
+		klog.V(2).Info("alicloud: using ecs_ram_role for ambient credentials")
+		cc = new(credentials.Config).
+			SetType("ecs_ram_role")
 	}
 
 	credential, err := credentials.NewCredential(cc)
 	if err != nil {
+		klog.Error(err, "alicloud: error creating credential")
 		return err
 	}
 
@@ -137,12 +143,14 @@ func (c *aliDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 	}
 	client, err := alidns.NewClient(config)
 	if err != nil {
+		klog.Error(err, "alicloud: error creating DNS client")
 		return err
 	}
 	c.aliDNSClient = client
 
 	zoneName, err := c.getHostedZone(ch.ResolvedZone)
 	if err != nil {
+		klog.Error(err, "alicloud: error getting hosted zones for present")
 		return fmt.Errorf("alicloud: error getting hosted zones: %v", err)
 	}
 
@@ -150,8 +158,13 @@ func (c *aliDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 
 	_, err = c.aliDNSClient.AddDomainRecord(recordAttributes)
 	if err != nil {
+		klog.Error(err, "alicloud: error adding domain record")
 		return fmt.Errorf("alicloud: error adding domain record: %v", err)
 	}
+
+
+	klog.V(4).Infof("alicloud: added domain record with attributes: %v", recordAttributes)
+	klog.V(2).Info("alicloud: successfully added domain record")
 	return nil
 }
 
@@ -162,13 +175,21 @@ func (c *aliDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 // This is in order to facilitate multiple DNS validations for the same domain
 // concurrently.
 func (c *aliDNSProviderSolver) CleanUp(ch *v1alpha1.ChallengeRequest) error {
+	if c.aliDNSClient == nil {
+		err := errors.New("client not initialized")
+		klog.Error( err, "alicloud: cannot clean up")
+		return err
+	}
+	
 	records, err := c.findTxtRecords(ch.ResolvedZone, ch.ResolvedFQDN)
 	if err != nil {
+		klog.Error(err, "alicloud: error finding txt records for cleanup")
 		return fmt.Errorf("alicloud: error finding txt records: %v", err)
 	}
 
 	_, err = c.getHostedZone(ch.ResolvedZone)
 	if err != nil {
+		klog.Error(err, "alicloud: error getting hosted zone for cleanup")
 		return fmt.Errorf("alicloud: %v", err)
 	}
 
@@ -178,10 +199,13 @@ func (c *aliDNSProviderSolver) CleanUp(ch *v1alpha1.ChallengeRequest) error {
 			request.RecordId = rec.RecordId
 			_, err = c.aliDNSClient.DeleteDomainRecord(request)
 			if err != nil {
+				klog.Error(err, "alicloud: error deleting domain record for cleanup")
 				return fmt.Errorf("alicloud: error deleting domain record: %v", err)
 			}
 		}
 	}
+
+	klog.V(2).Info("alicloud: successfully cleaned up domain record for challenge request")
 	return nil
 }
 
@@ -197,10 +221,13 @@ func (c *aliDNSProviderSolver) CleanUp(ch *v1alpha1.ChallengeRequest) error {
 func (c *aliDNSProviderSolver) Initialize(kubeClientConfig *rest.Config, stopCh <-chan struct{}) error {
 	cl, err := kubernetes.NewForConfig(kubeClientConfig)
 	if err != nil {
+		klog.Error(err, "alicloud: error creating client for initialize")
 		return err
 	}
 
 	c.client = cl
+
+	klog.V(4).Info("alicloud: initialized client")
 
 	return nil
 }
@@ -214,6 +241,7 @@ func loadConfig(cfgJSON *extapi.JSON) (aliDNSProviderConfig, error) {
 		return cfg, nil
 	}
 	if err := json.Unmarshal(cfgJSON.Raw, &cfg); err != nil {
+		klog.Error(err, "alicloud: error decoding solver config")
 		return cfg, fmt.Errorf("error decoding solver config: %v", err)
 	}
 
@@ -231,6 +259,7 @@ func (c *aliDNSProviderSolver) getHostedZone(resolvedZone string) (string, error
 		request.PageNumber = tea.Int64(startPage)
 		response, err := c.aliDNSClient.DescribeDomainsWithOptions(request, runtime)
 		if err != nil {
+			klog.Error(err, "alicloud: error describing domains")
 			return "", fmt.Errorf("alicloud: error describing domains: %v", err)
 		}
 
@@ -255,7 +284,9 @@ func (c *aliDNSProviderSolver) getHostedZone(resolvedZone string) (string, error
 	}
 
 	if hostedZone == "" {
-		return "", fmt.Errorf("zone %s not found in AliDNS", resolvedZone)
+		err := fmt.Errorf("zone %s not found in AliDNS", resolvedZone)
+		klog.Error(err, "alicloud: zone %s not found in AliDNS", resolvedZone)
+		return "", err
 	}
 	return hostedZone, nil
 }
@@ -272,6 +303,7 @@ func (c *aliDNSProviderSolver) newTxtRecord(zone, fqdn, value string) *alidns.Ad
 func (c *aliDNSProviderSolver) findTxtRecords(domain string, fqdn string) ([]*alidns.DescribeDomainRecordsResponseBodyDomainRecordsRecord, error) {
 	zoneName, err := c.getHostedZone(domain)
 	if err != nil {
+		klog.Error(err, "alicloud: error getting hosted zone for findTxtRecords")
 		return nil, err
 	}
 
@@ -283,6 +315,7 @@ func (c *aliDNSProviderSolver) findTxtRecords(domain string, fqdn string) ([]*al
 
 	result, err := c.aliDNSClient.DescribeDomainRecords(request)
 	if err != nil {
+		klog.Error(err, "alicloud: error describing domain records for findTxtRecords")
 		return records, fmt.Errorf("alicloud: error describing domain records: %v", err)
 	}
 
@@ -306,6 +339,7 @@ func (c *aliDNSProviderSolver) extractRecordName(fqdn, domain string) string {
 func (c *aliDNSProviderSolver) loadSecretData(selector cmmetav1.SecretKeySelector, ns string) ([]byte, error) {
 	secret, err := c.client.CoreV1().Secrets(ns).Get(context.TODO(), selector.Name, metav1.GetOptions{})
 	if err != nil {
+		klog.Error(err, "alicloud: error loading secret for loadSecretData")
 		return nil, errors.Wrapf(err, "failed to load secret %q", ns+"/"+selector.Name)
 	}
 
@@ -313,5 +347,6 @@ func (c *aliDNSProviderSolver) loadSecretData(selector cmmetav1.SecretKeySelecto
 		return data, nil
 	}
 
+	klog.Error(errors.New("no key in secret"), "alicloud: no key %q in secret %q", selector.Key, ns+"/"+selector.Name)
 	return nil, errors.Errorf("no key %q in secret %q", selector.Key, ns+"/"+selector.Name)
 }
